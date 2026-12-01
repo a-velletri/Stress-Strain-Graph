@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
+from matplotlib.ticker import PercentFormatter, ScalarFormatter
 from scipy import stats
 from pathlib import Path
 import warnings
@@ -29,7 +30,7 @@ from PyQt5.QtWidgets import (
     QGroupBox, QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView,
     QMessageBox, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
     QCheckBox, QSpinBox, QDoubleSpinBox, QLineEdit, QGridLayout, QRadioButton,
-    QButtonGroup
+     QButtonGroup, QColorDialog, QSizePolicy
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QFont, QColor
@@ -43,6 +44,7 @@ class LinearRegion:
         self.end_idx = end_idx
         self.name = name
         self.color = color  # Store the plot color for this region
+        self.annotation_position = None
         self.strain = strain[start_idx:end_idx+1]
         self.stress = stress[start_idx:end_idx+1]
         
@@ -52,7 +54,31 @@ class LinearRegion:
         )
         self.r_squared = r_value ** 2
         self.elastic_modulus = self.slope
-        
+
+        # The reported modulus remains the regression slope over the selected
+        # region.  The line drawn on the graph is a local tangent instead:
+        # estimate its slope from a small neighbourhood around the region
+        # midpoint and limit it to the selected region bounds.
+        midpoint = len(self.strain) // 2
+        tangent_half_window = max(2, len(self.strain) // 20)
+        local_start = max(0, midpoint - tangent_half_window)
+        local_end = min(len(self.strain), midpoint + tangent_half_window + 1)
+        if local_end - local_start >= 2:
+            self.tangent_slope, _, _, _, _ = stats.linregress(
+                self.strain[local_start:local_end],
+                self.stress[local_start:local_end]
+            )
+        else:
+            self.tangent_slope = self.slope
+        midpoint_x = self.strain[midpoint]
+        midpoint_y = self.stress[midpoint]
+        self.tangent_intercept = midpoint_y - self.tangent_slope * midpoint_x
+
+    def get_tangent_line(self):
+        """Return x/y coordinates for the local tangent over this region."""
+        x = np.array([self.strain[0], self.strain[-1]])
+        y = self.tangent_slope * x + self.tangent_intercept
+        return x, y
     def get_info_text(self):
         """Return formatted information about this region."""
         return (f"{self.name}:\n"
@@ -63,6 +89,12 @@ class LinearRegion:
                 f"  Intercept: {self.intercept:.4f} MPa\n"
                 f"  Std Error: {self.std_err:.4f}\n"
                 f"  P-value: {self.p_value:.4e}")
+
+
+# Keep fit lines visibly dashed at both screen resolution and high-DPI export.
+# The old (12, 7) pattern was too long for short selected regions and could
+# look almost continuous after rasterisation.
+FIT_LINE_STYLE = (0, (4, 3))
 
 
 class InteractivePlotCanvas(FigureCanvas):
@@ -83,6 +115,21 @@ class InteractivePlotCanvas(FigureCanvas):
         self.force = None
         self.raw_data = None
         self.data_start_row = 2  # Excel data typically starts at row 3 (0-indexed: 2)
+        self.excel_rows = None
+        self.source_columns = {'strain': 'A', 'force': 'B', 'stress': 'F'}
+        self.strain_as_percent = True
+        self.base_color = '#1f77b4'
+        self.force_color = '#2ca02c'
+        self.show_region_points_in_legend = False
+        self.show_region_fits_in_legend = True
+        self.fit_display_mode = 'samples'
+        self.fit_linewidth = 3.0
+        self.fit_dash_length = 4.0
+        self.fit_dash_gap = 3.0
+        self.show_region_samples = False
+        self.annotation_edge_color = '#333333'
+        self.annotation_face_color = '#fff700'
+        self.annotation_text_color = '#000000'
         
         self.selection_mode = False
         self.selected_points = []
@@ -109,11 +156,13 @@ class InteractivePlotCanvas(FigureCanvas):
         self.raw_data = raw_data
         
         self.ax.clear()
-        self.ax.plot(strain, stress, 'b-', linewidth=1.5, label='Stress-Strain', picker=5)
-        self.ax.set_xlabel('Normalized Strain [-]', fontsize=11, fontweight='bold')
+        self.ax.plot(strain, stress, color=self.base_color, linewidth=1.5, label='Stress-Strain', picker=5)
+        self._format_strain_axis()
         self.ax.set_ylabel('Stress [MPa]', fontsize=11, fontweight='bold')
         self.ax.set_title(title, fontsize=12, fontweight='bold')
         self.ax.grid(True, alpha=0.3, linestyle='--')
+        self.ax.set_xlim(left=0)
+        self.ax.set_ylim(bottom=0)
         self.ax.legend()
         
         self.draw()
@@ -126,8 +175,8 @@ class InteractivePlotCanvas(FigureCanvas):
         self.raw_data = raw_data
         
         self.ax.clear()
-        self.ax.plot(strain, force, 'g-', linewidth=1.5, label='Force-Strain', picker=5)
-        self.ax.set_xlabel('Normalized Strain [-]', fontsize=11, fontweight='bold')
+        self.ax.plot(strain, force, color=self.force_color, linewidth=1.5, label='Force-Strain', picker=5)
+        self._format_strain_axis()
         self.ax.set_ylabel('Force [N]', fontsize=11, fontweight='bold')
         self.ax.set_title(title, fontsize=12, fontweight='bold')
         self.ax.grid(True, alpha=0.3, linestyle='--')
@@ -259,16 +308,16 @@ class InteractivePlotCanvas(FigureCanvas):
         
         # Only emit if close enough to a point
         if distances[idx] < 0.01 * np.max(self.strain):
-            # Excel column: B for strain, C for force/stress (0-indexed: 1, 2)
             if self.stress is not None:
-                column = "F"  # Stress is in column F in the processed data
+                column = self.source_columns.get('stress', 'F')
             elif self.force is not None:
-                column = "B"  # Force is in column B
+                column = self.source_columns.get('force', 'B')
             else:
-                column = "E"  # Strain is in column E
-                
-            # Row in Excel (accounting for header rows)
-            excel_row = idx + self.data_start_row + 1
+                column = self.source_columns.get('strain', 'A')
+
+            # Use the original Excel row after invalid rows have been removed.
+            excel_row = (int(self.excel_rows[idx]) if self.excel_rows is not None
+                         else idx + self.data_start_row + 1)
             
             self.point_selected.emit(idx, self.strain[idx], y_data[idx], column, excel_row)
             
@@ -292,16 +341,18 @@ class InteractivePlotCanvas(FigureCanvas):
         else:
             color = region.color
         points, = self.ax.plot(region.strain, region.stress if self.stress is not None else y_data[region.start_idx:region.end_idx+1],
-                              'o', color=color, markersize=4, alpha=0.6, label=region.name)
+                              'o', color=color, markersize=2.5, alpha=0.28, zorder=3,
+                              visible=self.show_region_samples,
+                              label=region.name if self.show_region_points_in_legend and self.show_region_samples else '_nolegend_')
         
         # Plot fit line
-        fit_strain = np.array([region.strain[0], region.strain[-1]])
-        fit_y = region.slope * fit_strain + region.intercept
-        line, = self.ax.plot(fit_strain, fit_y, '--', color=color, linewidth=2,
-                           label=f'{region.name} Fit (R²={region.r_squared:.4f})')
+        fit_strain, fit_y, line_style, line_label = self.get_region_display(region)
+        line, = self.ax.plot(fit_strain, fit_y, linestyle=line_style, color=color,
+                            linewidth=self.fit_linewidth, dash_capstyle='butt', zorder=6,
+                           label=(line_label if self.show_region_fits_in_legend else '_nolegend_'))
         
         self.region_plots.append((points, line))
-        
+
         # Add E value annotation (initially invisible)
         mid_strain = (region.strain[0] + region.strain[-1]) / 2
         mid_y = region.slope * mid_strain + region.intercept
@@ -309,18 +360,49 @@ class InteractivePlotCanvas(FigureCanvas):
         annotation = self.ax.annotate(
             e_text,
             xy=(mid_strain, mid_y),
-            xytext=(10, 10),
+            xytext=(region.annotation_position if region.annotation_position is not None else (10, 10)),
             textcoords='offset points',
             fontsize=10,
             fontweight='bold',
-            color=color,
-            bbox=dict(boxstyle='round,pad=0.4', facecolor='white', edgecolor=color, alpha=0.8),
+            color=self.annotation_text_color,
+            bbox=dict(boxstyle='round,pad=0.4', facecolor=self.annotation_face_color,
+                      edgecolor=self.annotation_edge_color, alpha=0.8),
             visible=self.show_e_values
         )
         self.region_annotations.append(annotation)
-        
+        try:
+            annotation.draggable(True, use_blit=False)
+        except TypeError:
+            annotation.draggable()
+
         self.ax.legend()
         self.draw()
+
+    def get_region_display(self, region, strain=None, stress=None):
+        """Return the selected region's current display line and style."""
+        if self.fit_display_mode == 'samples':
+            sample_strain = region.strain if strain is None else strain
+            sample_stress = region.stress if stress is None else stress
+            return (sample_strain, sample_stress, '-',
+                    f'{region.name} Samples (R²={region.r_squared:.4f})')
+        x = np.array([region.strain[0], region.strain[-1]])
+        if self.fit_display_mode == 'regression':
+            y = region.slope * x + region.intercept
+            label = f'{region.name} Regression Fit (R²={region.r_squared:.4f})'
+        else:
+            y = region.tangent_slope * x + region.tangent_intercept
+            label = f'{region.name} Tangent (R²={region.r_squared:.4f})'
+        return x, y, (0, (self.fit_dash_length, self.fit_dash_gap)), label
+
+    def set_fit_display_options(self, mode, linewidth, dash_length, dash_gap,
+                                show_samples):
+        self.fit_display_mode = mode
+        self.fit_linewidth = float(linewidth)
+        self.fit_dash_length = float(dash_length)
+        self.fit_dash_gap = float(dash_gap)
+        self.show_region_samples = bool(show_samples)
+        if self.strain is not None:
+            self._replot_with_regions()
         
     def remove_linear_region(self, index):
         """Remove a linear region from the plot."""
@@ -370,6 +452,24 @@ class InteractivePlotCanvas(FigureCanvas):
         for annotation in self.region_annotations:
             annotation.set_visible(show)
         self.draw()
+
+    def set_legend_options(self, show_points, show_fits):
+        """Choose whether region points and fitted lines appear in the legend."""
+        self.show_region_points_in_legend = bool(show_points)
+        self.show_region_fits_in_legend = bool(show_fits)
+        if self.strain is not None:
+            self._replot_with_regions()
+
+    def set_annotation_style(self, edge_color, face_color, text_color):
+        """Set E annotation contour, fill, and text colours."""
+        self.annotation_edge_color = edge_color
+        self.annotation_face_color = face_color
+        self.annotation_text_color = text_color
+        for annotation in self.region_annotations:
+            annotation.set_color(text_color)
+            annotation.get_bbox_patch().set_edgecolor(edge_color)
+            annotation.get_bbox_patch().set_facecolor(face_color)
+        self.draw()
     
     def _replot_base(self):
         """Replot only the base stress-strain curve."""
@@ -388,13 +488,29 @@ class InteractivePlotCanvas(FigureCanvas):
         else:
             return
         
-        self.ax.plot(self.strain, y_data, 'b-', linewidth=1.5, label=label, picker=5)
-        self.ax.set_xlabel('Normalized Strain [-]', fontsize=11, fontweight='bold')
+        color = self.base_color if self.stress is not None else self.force_color
+        self.ax.plot(self.strain, y_data, color=color, linewidth=1.5, label=label, picker=5)
+        self._format_strain_axis()
         self.ax.set_ylabel(y_label, fontsize=11, fontweight='bold')
         self.ax.set_title(title, fontsize=12, fontweight='bold')
         self.ax.grid(True, alpha=0.3, linestyle='--')
         self.ax.legend()
         self.draw()
+
+    def _format_strain_axis(self):
+        """Apply the selected strain display unit without changing calculations."""
+        if self.strain_as_percent:
+            self.ax.xaxis.set_major_formatter(PercentFormatter(xmax=1.0, decimals=2))
+            self.ax.set_xlabel('Strain [%]', fontsize=11, fontweight='bold')
+        else:
+            self.ax.xaxis.set_major_formatter(ScalarFormatter(useMathText=True))
+            self.ax.set_xlabel('Normalized Strain [-]', fontsize=11, fontweight='bold')
+
+    def set_strain_display(self, as_percent):
+        """Toggle only the displayed x-axis unit; internal strain stays dimensionless."""
+        self.strain_as_percent = bool(as_percent)
+        if self.strain is not None:
+            self._replot_with_regions()
     
     def _replot_with_regions(self):
         """Replot base curve and all regions."""
@@ -419,14 +535,16 @@ class InteractivePlotCanvas(FigureCanvas):
             points, = self.ax.plot(
                 region.strain, 
                 region.stress if self.stress is not None else y_data[region.start_idx:region.end_idx+1],
-                'o', color=color, markersize=4, alpha=0.6, label=region.name
+                'o', color=color, markersize=2.5, alpha=0.28, zorder=3,
+                visible=self.show_region_samples,
+                label=region.name if self.show_region_points_in_legend and self.show_region_samples else '_nolegend_'
             )
             
             # Plot fit line
-            fit_strain = np.array([region.strain[0], region.strain[-1]])
-            fit_y = region.slope * fit_strain + region.intercept
-            line, = self.ax.plot(fit_strain, fit_y, '--', color=color, linewidth=2,
-                               label=f'{region.name} Fit (R²={region.r_squared:.4f})')
+            fit_strain, fit_y, line_style, line_label = self.get_region_display(region)
+            line, = self.ax.plot(fit_strain, fit_y, linestyle=line_style, color=color,
+                                linewidth=self.fit_linewidth, dash_capstyle='butt', zorder=6,
+                               label=(line_label if self.show_region_fits_in_legend else '_nolegend_'))
             
             self.region_plots.append((points, line))
             
@@ -438,22 +556,60 @@ class InteractivePlotCanvas(FigureCanvas):
             annotation = self.ax.annotate(
                 e_text,
                 xy=(mid_strain, mid_y),
-                xytext=(10, 10),
+                xytext=(region.annotation_position if region.annotation_position is not None else (10, 10)),
                 textcoords='offset points',
                 fontsize=10,
                 fontweight='bold',
-                color=color,
-                bbox=dict(boxstyle='round,pad=0.4', facecolor='white', edgecolor=color, alpha=0.8),
+                color=self.annotation_text_color,
+                bbox=dict(boxstyle='round,pad=0.4', facecolor=self.annotation_face_color,
+                          edgecolor=self.annotation_edge_color, alpha=0.8),
                 visible=self.show_e_values
             )
             self.region_annotations.append(annotation)
+            try:
+                annotation.draggable(True, use_blit=False)
+            except TypeError:
+                annotation.draggable()
         
         self.ax.legend()
         self.draw()
     
-    def export_plot(self, filename, dpi=300):
-        """Export the current plot to a file."""
-        self.fig.savefig(filename, dpi=dpi, bbox_inches='tight')
+    def export_plot(self, filename, dpi=300, include_region_points=False,
+                    include_annotations=False, size_inches=None):
+        """Export the plot without interactive selection overlays by default.
+
+        The fit lines remain visible; only the selected data-point markers,
+        E-value annotations, and temporary selection markers are hidden for
+        publication-style image export.
+        """
+        hidden_artists = []
+        forced_visible_artists = []
+        if not include_region_points:
+            hidden_artists.extend(points for points, _ in self.region_plots)
+        if not include_annotations:
+            hidden_artists.extend(self.region_annotations)
+        else:
+            forced_visible_artists.extend(self.region_annotations)
+        hidden_artists.extend(self.selection_markers)
+
+        artists_to_restore = hidden_artists + forced_visible_artists
+        previous_visibility = [(artist, artist.get_visible())
+                               for artist in artists_to_restore]
+        original_size = self.fig.get_size_inches().copy()
+        try:
+            if size_inches is not None:
+                self.fig.set_size_inches(*size_inches)
+            for artist, _ in previous_visibility:
+                artist.set_visible(False)
+            for artist in forced_visible_artists:
+                artist.set_visible(True)
+            self.fig.tight_layout()
+            self.fig.savefig(filename, dpi=dpi, bbox_inches='tight', pad_inches=0.15)
+        finally:
+            for artist, visible in previous_visibility:
+                artist.set_visible(visible)
+            self.fig.set_size_inches(*original_size)
+            self.draw_idle()
 
 
 class StatisticsDialog(QDialog):
@@ -788,6 +944,10 @@ class StressStrainGUI(QMainWindow):
         self.force = None
         self.stress = None
         self.raw_strain = None
+        self.excel_rows = None
+        self.source_columns = {'strain': 'A', 'force': 'B', 'stress': 'F'}
+        self.show_strain_percent = True
+        self.plot_colors = {'stress': '#000000', 'force': '#2ca02c'}
         
         # Store regions per sheet
         self.sheet_regions = {}  # Dictionary: sheet_name -> list of LinearRegion objects
@@ -826,6 +986,7 @@ class StressStrainGUI(QMainWindow):
         # Right side: Info and controls
         info_widget = self.create_info_widget()
         splitter.addWidget(info_widget)
+        self._update_annotation_button_styles()
         
         # Set splitter sizes (70% plots, 30% info)
         splitter.setSizes([1100, 500])
@@ -873,12 +1034,64 @@ class StressStrainGUI(QMainWindow):
         self.export_plots_btn.clicked.connect(self.export_current_plots)
         self.export_plots_btn.setEnabled(False)
         layout.addWidget(self.export_plots_btn)
+
+        self.export_force_btn = QPushButton("Export Force-Strain Plot")
+        self.export_force_btn.clicked.connect(self.export_current_force_plot)
+        self.export_force_btn.setEnabled(False)
+        layout.addWidget(self.export_force_btn)
         
         self.export_all_sheets_btn = QPushButton("Export All Sheets")
         self.export_all_sheets_btn.clicked.connect(self.export_all_sheets_plots)
         self.export_all_sheets_btn.setEnabled(False)
         layout.addWidget(self.export_all_sheets_btn)
-        
+
+        # Publication-oriented export controls
+        layout.addWidget(QLabel("DPI:"))
+        self.export_dpi_spin = QSpinBox()
+        self.export_dpi_spin.setRange(150, 1200)
+        self.export_dpi_spin.setValue(600)
+        self.export_dpi_spin.setToolTip("Raster export resolution. PDF/SVG remain vector formats.")
+        layout.addWidget(self.export_dpi_spin)
+
+        self._export_unit = "cm"
+        layout.addWidget(QLabel("Units:"))
+        self.export_unit_combo = QComboBox()
+        self.export_unit_combo.addItems(["cm", "px"])
+        self.export_unit_combo.currentTextChanged.connect(self.on_export_unit_changed)
+        layout.addWidget(self.export_unit_combo)
+
+        layout.addWidget(QLabel("Width:"))
+        self.export_width_spin = QDoubleSpinBox()
+        self.export_width_spin.setRange(1.0, 100.0)
+        self.export_width_spin.setDecimals(2)
+        self.export_width_spin.setValue(30.23)
+        self.export_width_spin.setSuffix(" cm")
+        self.export_width_spin.setToolTip("Default matches the 1190×768 reference aspect ratio.")
+        layout.addWidget(self.export_width_spin)
+
+        layout.addWidget(QLabel("Height:"))
+        self.export_height_spin = QDoubleSpinBox()
+        self.export_height_spin.setRange(1.0, 100.0)
+        self.export_height_spin.setDecimals(2)
+        self.export_height_spin.setValue(19.51)
+        self.export_height_spin.setSuffix(" cm")
+        self.export_height_spin.setToolTip("Default matches the 1190×768 reference aspect ratio.")
+        layout.addWidget(self.export_height_spin)
+
+        layout.addWidget(QLabel("Format:"))
+        self.export_format_combo = QComboBox()
+        self.export_format_combo.addItems(["PNG", "TIFF", "PDF", "SVG"])
+        self.export_format_combo.setToolTip("PDF/SVG are vector formats; PNG/TIFF use the selected DPI.")
+        layout.addWidget(self.export_format_combo)
+
+        self.stress_color_btn = QPushButton("Stress colour")
+        self.stress_color_btn.clicked.connect(lambda: self.choose_plot_color('stress'))
+        layout.addWidget(self.stress_color_btn)
+
+        self.force_color_btn = QPushButton("Force colour")
+        self.force_color_btn.clicked.connect(lambda: self.choose_plot_color('force'))
+        layout.addWidget(self.force_color_btn)
+
         # Statistics button
         self.stats_btn = QPushButton("E Statistics")
         self.stats_btn.clicked.connect(self.open_statistics_window)
@@ -892,6 +1105,7 @@ class StressStrainGUI(QMainWindow):
         self.file_label.setStyleSheet("color: gray; font-style: italic;")
         layout.addWidget(self.file_label)
         
+        self._update_color_button_styles()
         panel.setLayout(layout)
         return panel
         
@@ -904,10 +1118,17 @@ class StressStrainGUI(QMainWindow):
         force_group = QGroupBox("Force-Strain Curve")
         force_layout = QVBoxLayout()
         self.force_canvas = InteractivePlotCanvas()
+        self.force_canvas.force_color = self.plot_colors['force']
+        self.force_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.force_toolbar = NavigationToolbar(self.force_canvas, self)
         force_layout.addWidget(self.force_toolbar)
         force_layout.addWidget(self.force_canvas)
         force_group.setLayout(force_layout)
+        force_group.setCheckable(True)
+        force_group.setChecked(False)
+        force_group.toggled.connect(self.toggle_force_plot)
+        self.force_group = force_group
+        self.toggle_force_plot(False)
         layout.addWidget(force_group)
         
         # Stress-Strain plot with controls
@@ -916,6 +1137,8 @@ class StressStrainGUI(QMainWindow):
         
         # Canvas
         self.stress_canvas = InteractivePlotCanvas()
+        self.stress_canvas.base_color = self.plot_colors['stress']
+        self.stress_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stress_toolbar = NavigationToolbar(self.stress_canvas, self)
         stress_layout.addWidget(self.stress_toolbar)
         
@@ -925,25 +1148,26 @@ class StressStrainGUI(QMainWindow):
         stress_layout.addWidget(self.stress_canvas)
         
         # Region selection controls
-        region_controls = QHBoxLayout()
+        # Use multiple rows so labels remain readable at normal window sizes.
+        region_controls = QGridLayout()
         
         self.select_region_btn = QPushButton("Select Linear Region")
         self.select_region_btn.clicked.connect(self.start_region_selection)
         self.select_region_btn.setEnabled(False)
-        region_controls.addWidget(self.select_region_btn)
+        region_controls.addWidget(self.select_region_btn, 0, 0)
         
         self.finish_selection_btn = QPushButton("Finish Selection")
         self.finish_selection_btn.clicked.connect(self.finish_region_selection)
         self.finish_selection_btn.setEnabled(False)
-        region_controls.addWidget(self.finish_selection_btn)
+        region_controls.addWidget(self.finish_selection_btn, 0, 1)
         
         self.cancel_selection_btn = QPushButton("Cancel")
         self.cancel_selection_btn.clicked.connect(self.cancel_region_selection)
         self.cancel_selection_btn.setEnabled(False)
-        region_controls.addWidget(self.cancel_selection_btn)
+        region_controls.addWidget(self.cancel_selection_btn, 0, 2)
         
         # Selection mode controls
-        region_controls.addWidget(QLabel("Selection Mode:"))
+        region_controls.addWidget(QLabel("Selection Mode:"), 0, 3)
         self.selection_mode_group = QButtonGroup()
         
         self.freehand_radio = QRadioButton("Freehand (2 clicks)")
@@ -951,13 +1175,13 @@ class StressStrainGUI(QMainWindow):
         self.freehand_radio.setChecked(True)
         self.freehand_radio.toggled.connect(self.on_selection_mode_changed)
         self.selection_mode_group.addButton(self.freehand_radio)
-        region_controls.addWidget(self.freehand_radio)
+        region_controls.addWidget(self.freehand_radio, 0, 4)
         
         self.target_size_radio = QRadioButton("Target Size")
         self.target_size_radio.setToolTip("Specify number of points, then click start point")
         self.target_size_radio.toggled.connect(self.on_selection_mode_changed)
         self.selection_mode_group.addButton(self.target_size_radio)
-        region_controls.addWidget(self.target_size_radio)
+        region_controls.addWidget(self.target_size_radio, 0, 5)
         
         # Sample size controls
         self.sample_size_spin = QSpinBox()
@@ -966,30 +1190,46 @@ class StressStrainGUI(QMainWindow):
         self.sample_size_spin.setValue(400)
         self.sample_size_spin.setPrefix("Points: ")
         self.sample_size_spin.setEnabled(False)  # Disabled by default since freehand is selected
-        region_controls.addWidget(self.sample_size_spin)
+        region_controls.addWidget(self.sample_size_spin, 1, 0)
         
         self.use_last_size_btn = QPushButton("Use Last Size")
         self.use_last_size_btn.clicked.connect(self.use_last_sample_size)
         self.use_last_size_btn.setEnabled(False)
-        region_controls.addWidget(self.use_last_size_btn)
+        region_controls.addWidget(self.use_last_size_btn, 1, 1)
         
         self.sample_size_label = QLabel("")
         self.sample_size_label.setStyleSheet("font-weight: bold; color: blue;")
-        region_controls.addWidget(self.sample_size_label)
+        region_controls.addWidget(self.sample_size_label, 1, 2)
         
         self.clear_regions_btn = QPushButton("Clear All Regions")
         self.clear_regions_btn.clicked.connect(self.clear_all_regions)
         self.clear_regions_btn.setEnabled(False)
-        region_controls.addWidget(self.clear_regions_btn)
+        region_controls.addWidget(self.clear_regions_btn, 1, 3)
         
         # E values toggle
         self.show_e_checkbox = QCheckBox("Show E values on graph")
         self.show_e_checkbox.setChecked(False)
         self.show_e_checkbox.stateChanged.connect(self.toggle_e_display)
         self.show_e_checkbox.setEnabled(False)
-        region_controls.addWidget(self.show_e_checkbox)
-        
-        region_controls.addStretch()
+        region_controls.addWidget(self.show_e_checkbox, 1, 4)
+
+        self.show_region_points_checkbox = QCheckBox("Points in legend")
+        self.show_region_points_checkbox.setChecked(False)
+        self.show_region_points_checkbox.stateChanged.connect(self.update_legend_options)
+        region_controls.addWidget(self.show_region_points_checkbox, 1, 5)
+
+        self.show_region_fits_checkbox = QCheckBox("Fits in legend")
+        self.show_region_fits_checkbox.setChecked(True)
+        self.show_region_fits_checkbox.stateChanged.connect(self.update_legend_options)
+        region_controls.addWidget(self.show_region_fits_checkbox, 2, 0)
+
+        self.strain_percent_checkbox = QCheckBox("Show strain as %")
+        self.strain_percent_checkbox.setChecked(True)
+        self.strain_percent_checkbox.setToolTip("Display strain in percent; calculations still use dimensionless strain.")
+        self.strain_percent_checkbox.stateChanged.connect(self.toggle_strain_display)
+        region_controls.addWidget(self.strain_percent_checkbox, 2, 1)
+
+        region_controls.setColumnStretch(6, 1)
         
         stress_layout.addLayout(region_controls)
         stress_group.setLayout(stress_layout)
@@ -997,6 +1237,14 @@ class StressStrainGUI(QMainWindow):
         
         widget.setLayout(layout)
         return widget
+
+    def toggle_force_plot(self, expanded):
+        """Collapse the optional force plot to give the stress plot priority."""
+        self.force_toolbar.setVisible(expanded)
+        self.force_canvas.setVisible(expanded)
+        group = self.sender() or getattr(self, 'force_group', None)
+        if group is not None:
+            group.setMaximumHeight(16777215 if expanded else 42)
         
     def create_info_widget(self):
         """Create the right-side info widget."""
@@ -1072,7 +1320,37 @@ class StressStrainGUI(QMainWindow):
         point_layout.addWidget(self.point_info_text)
         point_group.setLayout(point_layout)
         layout.addWidget(point_group)
-        
+
+        # Explicit source mapping and selected-range panel
+        mapping_group = QGroupBox("Excel data used for stress-strain")
+        mapping_layout = QVBoxLayout()
+        self.data_mapping_text = QTextEdit()
+        self.data_mapping_text.setReadOnly(True)
+        self.data_mapping_text.setMaximumHeight(170)
+        self.data_mapping_text.setText("Load an Excel file to see the source columns and rows.")
+        mapping_layout.addWidget(self.data_mapping_text)
+        self.export_selected_btn = QPushButton("Export selected range(s) for plotting")
+        self.export_selected_btn.clicked.connect(self.export_selected_ranges)
+        self.export_selected_btn.setEnabled(False)
+        mapping_layout.addWidget(self.export_selected_btn)
+        mapping_group.setLayout(mapping_layout)
+        layout.addWidget(mapping_group)
+
+        annotation_group = QGroupBox("E annotation style")
+        annotation_layout = QHBoxLayout()
+        annotation_layout.addWidget(QLabel("Drag labels on graph:"))
+        self.annotation_edge_btn = QPushButton("Contour")
+        self.annotation_edge_btn.clicked.connect(lambda: self.choose_annotation_color('edge'))
+        annotation_layout.addWidget(self.annotation_edge_btn)
+        self.annotation_face_btn = QPushButton("Fill")
+        self.annotation_face_btn.clicked.connect(lambda: self.choose_annotation_color('face'))
+        annotation_layout.addWidget(self.annotation_face_btn)
+        self.annotation_text_btn = QPushButton("Text")
+        self.annotation_text_btn.clicked.connect(lambda: self.choose_annotation_color('text'))
+        annotation_layout.addWidget(self.annotation_text_btn)
+        annotation_group.setLayout(annotation_layout)
+        layout.addWidget(annotation_group)
+
         # Linear regions info
         regions_group = QGroupBox("Linear Regions Analysis")
         regions_layout = QVBoxLayout()
@@ -1086,6 +1364,54 @@ class StressStrainGUI(QMainWindow):
         remove_region_btn = QPushButton("Remove Selected Region")
         remove_region_btn.clicked.connect(self.remove_selected_region)
         regions_layout.addWidget(remove_region_btn)
+
+        self.tangent_color_btn = QPushButton("Set selected tangent colour")
+        self.tangent_color_btn.clicked.connect(self.choose_selected_tangent_color)
+        regions_layout.addWidget(self.tangent_color_btn)
+
+        display_layout = QHBoxLayout()
+        display_layout.addWidget(QLabel("Region display:"))
+        self.fit_display_combo = QComboBox()
+        self.fit_display_combo.addItems(["Local tangent", "Regression fit", "Selected samples"])
+        self.fit_display_combo.setCurrentIndex(2)
+        self.fit_display_combo.setToolTip(
+            "Choose whether the region is shown as a local tangent, regression fit, or the selected samples."
+        )
+        self.fit_display_combo.currentIndexChanged.connect(self.update_fit_display_options)
+        display_layout.addWidget(self.fit_display_combo)
+
+        display_layout.addWidget(QLabel("Line width:"))
+        self.fit_linewidth_spin = QDoubleSpinBox()
+        self.fit_linewidth_spin.setRange(0.2, 8.0)
+        self.fit_linewidth_spin.setSingleStep(0.2)
+        self.fit_linewidth_spin.setValue(3.0)
+        self.fit_linewidth_spin.valueChanged.connect(self.update_fit_display_options)
+        display_layout.addWidget(self.fit_linewidth_spin)
+
+        display_layout.addWidget(QLabel("Dash:"))
+        self.fit_dash_length_spin = QDoubleSpinBox()
+        self.fit_dash_length_spin.setRange(0.5, 30.0)
+        self.fit_dash_length_spin.setSingleStep(0.5)
+        self.fit_dash_length_spin.setValue(4.0)
+        self.fit_dash_length_spin.valueChanged.connect(self.update_fit_display_options)
+        display_layout.addWidget(self.fit_dash_length_spin)
+
+        display_layout.addWidget(QLabel("Gap:"))
+        self.fit_dash_gap_spin = QDoubleSpinBox()
+        self.fit_dash_gap_spin.setRange(0.5, 30.0)
+        self.fit_dash_gap_spin.setSingleStep(0.5)
+        self.fit_dash_gap_spin.setValue(3.0)
+        self.fit_dash_gap_spin.valueChanged.connect(self.update_fit_display_options)
+        display_layout.addWidget(self.fit_dash_gap_spin)
+
+        self.show_region_samples_checkbox = QCheckBox("Show samples")
+        self.show_region_samples_checkbox.setChecked(False)
+        self.show_region_samples_checkbox.setToolTip(
+            "Show selected sample markers on the live graph; exports remain clean."
+        )
+        self.show_region_samples_checkbox.stateChanged.connect(self.update_fit_display_options)
+        display_layout.addWidget(self.show_region_samples_checkbox)
+        regions_layout.addLayout(display_layout)
         
         # Detailed info for selected region
         self.region_detail_text = QTextEdit()
@@ -1121,6 +1447,7 @@ class StressStrainGUI(QMainWindow):
                 self.force = None
                 self.stress = None
                 self.raw_strain = None
+                self.excel_rows = None
                 
                 # Clear sheet-specific data
                 self.sheet_regions = {}
@@ -1155,7 +1482,9 @@ class StressStrainGUI(QMainWindow):
                 self.close_file_btn.setEnabled(False)
                 self.export_excel_btn.setEnabled(False)
                 self.export_plots_btn.setEnabled(False)
+                self.export_force_btn.setEnabled(False)
                 self.export_all_sheets_btn.setEnabled(False)
+                self.export_selected_btn.setEnabled(False)
                 self.stats_btn.setEnabled(False)
                 self.save_session_btn.setEnabled(False)
                 self.select_region_btn.setEnabled(False)
@@ -1208,6 +1537,7 @@ class StressStrainGUI(QMainWindow):
                 self.close_file_btn.setEnabled(True)
                 self.export_excel_btn.setEnabled(True)
                 self.export_plots_btn.setEnabled(True)
+                self.export_force_btn.setEnabled(True)
                 self.export_all_sheets_btn.setEnabled(True)
                 self.stats_btn.setEnabled(True)
                 self.save_session_btn.setEnabled(True)
@@ -1273,11 +1603,14 @@ class StressStrainGUI(QMainWindow):
             # Extract strain and force (first two columns)
             self.raw_strain = pd.to_numeric(data_df.iloc[:, 0], errors='coerce').values
             self.force = pd.to_numeric(data_df.iloc[:, 1], errors='coerce').values
+            source_rows = np.arange(3, 3 + len(data_df))
             
             # Remove NaN values
             valid_mask = ~(np.isnan(self.raw_strain) | np.isnan(self.force))
             self.raw_strain = self.raw_strain[valid_mask]
             self.force = self.force[valid_mask]
+            self.excel_rows = source_rows[valid_mask]
+            self.source_columns = {'strain': 'A', 'force': 'B', 'stress': 'F'}
             
             # Calculate normalized strain and stress using GUI values
             self.strain = self.raw_strain / self.geometry_params['L0']
@@ -1292,6 +1625,7 @@ class StressStrainGUI(QMainWindow):
             # Clear region data without trying to remove artists (plot will be cleared anyway)
             self.stress_canvas.region_plots = []
             self.stress_canvas.linear_regions = []
+            self.stress_canvas.region_annotations = []
             
             # Plot data
             self.force_canvas.plot_force_strain(
@@ -1308,6 +1642,12 @@ class StressStrainGUI(QMainWindow):
                 self.raw_data,
                 f"Stress-Strain: {sheet_name}"
             )
+            for canvas in (self.force_canvas, self.stress_canvas):
+                canvas.excel_rows = self.excel_rows
+                canvas.source_columns = self.source_columns.copy()
+                canvas.strain_as_percent = self.show_strain_percent
+            self.update_data_mapping()
+            self.export_selected_btn.setEnabled(True)
             
             # Enable region selection
             self.select_region_btn.setEnabled(True)
@@ -1330,6 +1670,14 @@ class StressStrainGUI(QMainWindow):
                             self.stress,
                             region_data['name']
                         )
+                        new_region.annotation_position = (
+                            tuple(region_data['annotation_position'])
+                            if region_data.get('annotation_position') is not None else None
+                        )
+                        new_region.annotation_position = (
+                            tuple(region_data['annotation_position'])
+                            if region_data.get('annotation_position') is not None else None
+                        )
                     else:
                         new_region = LinearRegion(
                             region_data.start_idx,
@@ -1337,6 +1685,12 @@ class StressStrainGUI(QMainWindow):
                             self.strain,
                             self.stress,
                             region_data.name
+                        )
+                        new_region.annotation_position = getattr(
+                            region_data, 'annotation_position', None
+                        )
+                        new_region.annotation_position = getattr(
+                            region_data, 'annotation_position', None
                         )
                     
                     reconstructed_regions.append(new_region)
@@ -1359,7 +1713,18 @@ class StressStrainGUI(QMainWindow):
     def on_sheet_changed(self, sheet_name):
         """Handle sheet selection change."""
         if sheet_name:
+            self.save_current_annotation_positions()
             self.load_sheet(sheet_name)
+
+    def save_current_annotation_positions(self):
+        """Store draggable E-label positions before changing sheets."""
+        if not self.current_sheet or not self.stress_canvas.linear_regions:
+            return
+        for region, annotation in zip(
+                self.stress_canvas.linear_regions,
+                self.stress_canvas.region_annotations):
+            region.annotation_position = tuple(annotation.get_position())
+        self.sheet_regions[self.current_sheet] = self.stress_canvas.linear_regions.copy()
     
     def update_geometry_params(self):
         """Update geometry parameters from GUI inputs."""
@@ -1446,12 +1811,15 @@ class StressStrainGUI(QMainWindow):
     def on_selection_updated(self, sample_size):
         """Handle selection update to show current sample size."""
         self.sample_size_label.setText(f"Current: {sample_size} points")
+        self.update_data_mapping()
             
     def on_point_selected(self, idx, x, y, column, row):
         """Handle point selection (hover) event."""
+        strain_display = x * 100.0 if self.show_strain_percent else x
+        strain_label = "Strain [%]" if self.show_strain_percent else "Strain [-]"
         info_text = (f"Index: {idx}\n"
                     f"Excel Location: Column {column}, Row {row}\n"
-                    f"Strain: {x:.6f}\n"
+                    f"{strain_label}: {strain_display:.6f}\n"
                     f"Stress: {y:.2f} MPa")
         
         if self.force is not None and idx < len(self.force):
@@ -1460,6 +1828,7 @@ class StressStrainGUI(QMainWindow):
             info_text += f"\nRaw Strain: {self.raw_strain[idx]:.4f} mm"
             
         self.point_info_text.setText(info_text)
+        self.update_data_mapping()
         
     def start_region_selection(self):
         """Start interactive region selection."""
@@ -1575,6 +1944,7 @@ class StressStrainGUI(QMainWindow):
             
             # Show info
             self.region_detail_text.setText(region.get_info_text())
+            self.update_data_mapping()
             
             # Update sample size label
             self.sample_size_label.setText(f"Last: {actual_size} points")
@@ -1585,6 +1955,7 @@ class StressStrainGUI(QMainWindow):
             self.select_region_btn.setEnabled(True)
             self.finish_selection_btn.setEnabled(False)
             self.cancel_selection_btn.setEnabled(False)
+            self.update_data_mapping()
             
             # Update E values display if checkbox is checked
             if self.show_e_checkbox.isChecked():
@@ -1623,6 +1994,37 @@ class StressStrainGUI(QMainWindow):
         """Toggle display of E values on the graph."""
         show = state == Qt.Checked
         self.stress_canvas.toggle_e_values(show)
+
+    def choose_selected_tangent_color(self):
+        """Change the curve and tangent colour for the selected region."""
+        current_row = self.regions_list.currentRow()
+        if current_row < 0 or current_row >= len(self.stress_canvas.linear_regions):
+            QMessageBox.information(self, "No Selection", "Select a region first.")
+            return
+        region = self.stress_canvas.linear_regions[current_row]
+        if isinstance(region.color, (tuple, list, np.ndarray)):
+            current = QColor.fromRgbF(float(region.color[0]), float(region.color[1]),
+                                       float(region.color[2]))
+        else:
+            current = QColor(region.color) if region.color is not None else QColor('#1f77b4')
+        color = QColorDialog.getColor(current, self, "Choose tangent colour")
+        if not color.isValid():
+            return
+        region.color = color.name()
+        self.stress_canvas._replot_with_regions()
+
+    def update_fit_display_options(self):
+        """Apply the selected region display and dash styling."""
+        if not hasattr(self, 'fit_display_combo'):
+            return
+        modes = ('tangent', 'regression', 'samples')
+        self.stress_canvas.set_fit_display_options(
+            modes[self.fit_display_combo.currentIndex()],
+            self.fit_linewidth_spin.value(),
+            self.fit_dash_length_spin.value(),
+            self.fit_dash_gap_spin.value(),
+            self.show_region_samples_checkbox.isChecked(),
+        )
     
     def remove_selected_region(self):
         """Remove the selected region from the list."""
@@ -1675,6 +2077,182 @@ class StressStrainGUI(QMainWindow):
             self.stress_canvas.clear_all_regions()
             self.regions_list.clear()
             self.region_detail_text.clear()
+
+    def toggle_strain_display(self, state):
+        """Switch the graph label/ticks between dimensionless strain and percent."""
+        self.show_strain_percent = state == Qt.Checked
+        self.force_canvas.set_strain_display(self.show_strain_percent)
+        self.stress_canvas.set_strain_display(self.show_strain_percent)
+        self.update_data_mapping()
+
+    def choose_plot_color(self, plot_kind):
+        """Choose a colour and refresh the corresponding plot."""
+        current = QColor(self.plot_colors[plot_kind])
+        color = QColorDialog.getColor(current, self, f"Choose {plot_kind} plot colour")
+        if not color.isValid():
+            return
+        value = color.name()
+        self.plot_colors[plot_kind] = value
+        if plot_kind == 'stress':
+            self.stress_canvas.base_color = value
+            if self.stress is not None:
+                self.stress_canvas._replot_with_regions()
+        else:
+            self.force_canvas.force_color = value
+            if self.force is not None:
+                self.force_canvas._replot_base()
+        self._update_color_button_styles()
+
+    def update_legend_options(self, _state=None):
+        """Refresh the legend using the selected point/fit entries."""
+        self.stress_canvas.set_legend_options(
+            self.show_region_points_checkbox.isChecked(),
+            self.show_region_fits_checkbox.isChecked(),
+        )
+
+    def choose_annotation_color(self, component):
+        """Choose one of the E annotation colours."""
+        attribute = {
+            'edge': 'annotation_edge_color',
+            'face': 'annotation_face_color',
+            'text': 'annotation_text_color',
+        }[component]
+        color = QColorDialog.getColor(QColor(getattr(self.stress_canvas, attribute)), self,
+                                      f"Choose E annotation {component} colour")
+        if not color.isValid():
+            return
+        setattr(self.stress_canvas, attribute, color.name())
+        self.stress_canvas.set_annotation_style(
+            self.stress_canvas.annotation_edge_color,
+            self.stress_canvas.annotation_face_color,
+            self.stress_canvas.annotation_text_color,
+        )
+        self._update_annotation_button_styles()
+
+    def _update_annotation_button_styles(self):
+        """Keep E style controls in the standard readable button style."""
+        buttons = {
+            self.annotation_edge_btn: self.stress_canvas.annotation_edge_color,
+            self.annotation_face_btn: self.stress_canvas.annotation_face_color,
+            self.annotation_text_btn: self.stress_canvas.annotation_text_color,
+        }
+        for button, color in buttons.items():
+            button.setStyleSheet("")
+            button.setToolTip(f"Current colour: {color}")
+
+    def _update_color_button_styles(self):
+        """Make the selected colours visible on the controls."""
+        for kind, button in (('stress', self.stress_color_btn), ('force', self.force_color_btn)):
+            button.setStyleSheet(
+                f"background-color: {self.plot_colors[kind]}; color: white; font-weight: bold;"
+            )
+
+    def on_export_unit_changed(self, new_unit):
+        """Switch export size controls between centimetres and pixels."""
+        if not hasattr(self, 'export_width_spin') or new_unit == self._export_unit:
+            return
+        dpi = self.export_dpi_spin.value()
+        old_factor = 2.54 if self._export_unit == 'cm' else dpi
+        width_inches = self.export_width_spin.value() / old_factor
+        height_inches = self.export_height_spin.value() / old_factor
+        self._export_unit = new_unit
+        new_factor = 2.54 if new_unit == 'cm' else dpi
+        for spin, value in ((self.export_width_spin, width_inches * new_factor),
+                            (self.export_height_spin, height_inches * new_factor)):
+            spin.blockSignals(True)
+            if new_unit == 'px':
+                spin.setRange(100, 30000)
+                spin.setDecimals(0)
+                spin.setSuffix(' px')
+            else:
+                spin.setRange(1.0, 100.0)
+                spin.setDecimals(2)
+                spin.setSuffix(' cm')
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+    def get_export_size_inches(self):
+        """Return the requested export canvas size in inches for Matplotlib."""
+        if self._export_unit == 'px':
+            dpi = self.export_dpi_spin.value()
+            return (self.export_width_spin.value() / dpi,
+                    self.export_height_spin.value() / dpi)
+        return (self.export_width_spin.value() / 2.54,
+                self.export_height_spin.value() / 2.54)
+
+    def update_data_mapping(self):
+        """Show the exact source columns and rows currently used in the analysis."""
+        if self.excel_rows is None or len(self.excel_rows) == 0:
+            return
+        rows = [int(row) for row in self.excel_rows]
+        row_text = f"{rows[0]}–{rows[-1]} ({len(rows)} valid plotted rows)"
+        selected = self.stress_canvas.selected_points
+        if len(selected) == 2:
+            lo, hi = sorted(selected)
+            selected_text = f"Current graph selection: rows {int(rows[lo])}–{int(rows[hi])}"
+        elif self.stress_canvas.linear_regions:
+            parts = []
+            for region in self.stress_canvas.linear_regions:
+                parts.append(f"{int(rows[region.start_idx])}–{int(rows[region.end_idx])}")
+            selected_text = "Saved selected range(s): " + ", ".join(parts)
+        else:
+            selected_text = "Current graph selection: none"
+        strain_unit = "%" if self.show_strain_percent else "dimensionless"
+        self.data_mapping_text.setText(
+            f"Sheet: {self.current_sheet}\n"
+            f"Strain input: Excel column {self.source_columns['strain']}\n"
+            f"Force input: Excel column {self.source_columns['force']}\n"
+            f"Calculated stress: Excel column {self.source_columns['stress']}\n"
+            f"Data rows used: {row_text}\n"
+            f"Displayed strain: {strain_unit} (calculation remains dimensionless)\n"
+            f"{selected_text}"
+        )
+
+    def export_selected_ranges(self):
+        """Export the exact selected data rows with source coordinates to CSV."""
+        if self.current_sheet is None or self.excel_rows is None:
+            QMessageBox.warning(self, "No Data", "Please load an Excel file first.")
+            return
+
+        ranges = [(r.start_idx, r.end_idx, r.name) for r in self.stress_canvas.linear_regions]
+        if not ranges and len(self.stress_canvas.selected_points) == 2:
+            lo, hi = sorted(self.stress_canvas.selected_points)
+            ranges = [(lo, hi, "Current selection")]
+        if not ranges:
+            QMessageBox.warning(self, "No Selection", "Select two graph points or finish a linear region first.")
+            return
+
+        records = []
+        for start, end, name in ranges:
+            for idx in range(start, end + 1):
+                records.append({
+                    'sheet': self.current_sheet,
+                    'selection': name,
+                    'source_excel_row': int(self.excel_rows[idx]),
+                    'strain_source_column': self.source_columns['strain'],
+                    'force_source_column': self.source_columns['force'],
+                    'stress_output_column': self.source_columns['stress'],
+                    'raw_strain_mm': float(self.raw_strain[idx]),
+                    'force_N': float(self.force[idx]),
+                    'normalized_strain': float(self.strain[idx]),
+                    'strain_percent': float(self.strain[idx] * 100.0),
+                    'stress_MPa': float(self.stress[idx]),
+                })
+        output = pd.DataFrame(records)
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export Selected Ranges", f"{self.current_sheet}_selected_ranges.csv",
+            "CSV Files (*.csv);;Excel Files (*.xlsx)"
+        )
+        if not filename:
+            return
+        try:
+            if filename.lower().endswith('.xlsx'):
+                output.to_excel(filename, index=False)
+            else:
+                output.to_csv(filename, index=False)
+            QMessageBox.information(self, "Export Successful", f"Exact selected rows exported to:\n{filename}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Error", f"Could not export selected ranges:\n{exc}")
             
     def export_to_excel(self):
         """Export analysis results to Excel."""
@@ -1862,10 +2440,11 @@ class StressStrainGUI(QMainWindow):
         dialog.exec_()
     
     def export_current_plots(self):
-        """Export current sheet plots to image files."""
+        """Export only the current sheet stress-strain plot."""
         if not self.excel_file or not self.current_sheet:
             QMessageBox.warning(self, "No Data", "Please load an Excel file first.")
             return
+        self.save_current_annotation_positions()
             
         directory = QFileDialog.getExistingDirectory(
             self,
@@ -1875,29 +2454,81 @@ class StressStrainGUI(QMainWindow):
         
         if directory:
             try:
-                # Export force-strain plot
-                force_file = Path(directory) / f"{self.current_sheet}_force_strain.png"
-                self.force_canvas.export_plot(str(force_file))
-                
-                # Export stress-strain plot
-                stress_file = Path(directory) / f"{self.current_sheet}_stress_strain.png"
-                self.stress_canvas.export_plot(str(stress_file))
+                file_suffix = self.export_format_combo.currentText().lower()
+                export_dpi = self.export_dpi_spin.value()
+                export_size = self.get_export_size_inches()
+                stress_file = Path(directory) / f"{self.current_sheet}_stress_strain.{file_suffix}"
+                self.stress_canvas.export_plot(
+                    str(stress_file),
+                    dpi=export_dpi,
+                    include_annotations=self.stress_canvas.show_e_values,
+                    size_inches=export_size,
+                )
                 
                 QMessageBox.information(
                     self,
                     "Export Successful",
                     f"Plots saved to:\n{directory}\n\n"
-                    f"Files:\n- {force_file.name}\n- {stress_file.name}"
+                    f"File:\n- {stress_file.name}"
                 )
                 
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export plots:\n{str(e)}")
+
+    def export_current_force_plot(self):
+        """Export only the current sheet force-strain plot."""
+        if not self.excel_file or not self.current_sheet:
+            QMessageBox.warning(self, "No Data", "Please load an Excel file first.")
+            return
+        self.save_current_annotation_positions()
+
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            "Select Directory for Force-Strain Plot",
+            str(Path(self.excel_file).parent)
+        )
+        if directory:
+            try:
+                file_suffix = self.export_format_combo.currentText().lower()
+                export_dpi = self.export_dpi_spin.value()
+                force_file = Path(directory) / f"{self.current_sheet}_force_strain.{file_suffix}"
+                self.force_canvas.export_plot(
+                    str(force_file), dpi=export_dpi,
+                    size_inches=self.get_export_size_inches()
+                )
+                QMessageBox.information(
+                    self, "Export Successful", f"File saved to:\n{force_file}"
+                )
+            except Exception as e:
+                QMessageBox.critical(self, "Error", f"Failed to export force-strain plot:\n{str(e)}")
     
+    def _add_export_e_annotation(self, ax, region, x, y, index):
+        """Draw an E label in temporary all-sheet export figures."""
+        if not self.stress_canvas.show_e_values:
+            return
+        position = getattr(region, 'annotation_position', None)
+        ax.annotate(
+            f'E{index}: {region.elastic_modulus:.2f} MPa',
+            xy=(x, y),
+            xytext=position if position is not None else (10, 10),
+            textcoords='offset points',
+            fontsize=10,
+            fontweight='bold',
+            color=self.stress_canvas.annotation_text_color,
+            bbox=dict(
+                boxstyle='round,pad=0.4',
+                facecolor=self.stress_canvas.annotation_face_color,
+                edgecolor=self.stress_canvas.annotation_edge_color,
+                alpha=0.8,
+            ),
+        )
+
     def export_all_sheets_plots(self):
         """Export stress-strain plots for all sheets."""
         if not self.excel_file:
             QMessageBox.warning(self, "No Data", "Please load an Excel file first.")
             return
+        self.save_current_annotation_positions()
             
         directory = QFileDialog.getExistingDirectory(
             self,
@@ -1912,6 +2543,7 @@ class StressStrainGUI(QMainWindow):
                 
                 # Create a temporary canvas for plotting
                 temp_figure = Figure(figsize=(10, 6))
+                temp_figure.set_size_inches(*self.get_export_size_inches())
                 temp_ax = temp_figure.add_subplot(111)
                 
                 exported_files = []
@@ -1940,7 +2572,10 @@ class StressStrainGUI(QMainWindow):
                     
                     # Clear and plot
                     temp_ax.clear()
-                    temp_ax.plot(strain, stress, 'b-', linewidth=1.5, label='Stress-Strain')
+                    temp_ax.plot(
+                        strain, stress, color=self.plot_colors['stress'],
+                        linewidth=1.5, label='Stress-Strain'
+                    )
                     
                     # Add regions if they exist for this sheet
                     if sheet_name in self.sheet_regions:
@@ -1951,59 +2586,51 @@ class StressStrainGUI(QMainWindow):
                             region_strain = strain[region.start_idx:region.end_idx+1]
                             region_stress = stress[region.start_idx:region.end_idx+1]
                             
-                            # Plot points
-                            temp_ax.plot(region_strain, region_stress, 'o', 
-                                       color=color, markersize=4, alpha=0.6, label=region.name)
-                            
-                            # Plot fit line
-                            fit_strain = np.array([region_strain[0], region_strain[-1]])
-                            fit_y = region.slope * fit_strain + region.intercept
-                            temp_ax.plot(fit_strain, fit_y, '--', color=color, linewidth=2,
-                                       label=f'{region.name} Fit (R²={region.r_squared:.4f})')
-                            
-                            # Add E value annotation if show_e_values is enabled
-                            if self.stress_canvas.show_e_values:
-                                mid_x = region_strain[len(region_strain)//2]
-                                mid_y = region_stress[len(region_stress)//2]
-                                temp_ax.annotate(f'E = {region.elastic_modulus:.2f} MPa',
-                                               xy=(mid_x, mid_y),
-                                               xytext=(mid_x * 1.3, mid_y * 1.1),
-                                               fontsize=10, fontweight='bold',
-                                               bbox=dict(boxstyle='round,pad=0.4', facecolor='yellow', alpha=0.7),
-                                               arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0.2'))
+                            # Export the fit, but not the interactive selected
+                            # points or E-value annotation.
+                            fit_strain, fit_y, line_style, line_label = self.stress_canvas.get_region_display(
+                                region, region_strain, region_stress)
+                            temp_ax.plot(fit_strain, fit_y, linestyle=line_style, color=color,
+                                        linewidth=self.stress_canvas.fit_linewidth,
+                                        dash_capstyle='butt', zorder=6,
+                                       label=(line_label if self.show_region_fits_checkbox.isChecked() else '_nolegend_'))
+                            mid_idx = len(region_strain) // 2
+                            self._add_export_e_annotation(
+                                temp_ax, region, region_strain[mid_idx], region_stress[mid_idx], idx + 1
+                            )
                     
                     # Add regions from current sheet if it matches
                     elif sheet_name == original_sheet and self.stress_canvas.linear_regions:
                         for idx, region in enumerate(self.stress_canvas.linear_regions):
                             color = plt.cm.tab10(idx)
-                            temp_ax.plot(region.strain, region.stress, 'o', 
-                                       color=color, markersize=4, alpha=0.6, label=region.name)
-                            
-                            fit_strain = np.array([region.strain[0], region.strain[-1]])
-                            fit_y = region.slope * fit_strain + region.intercept
-                            temp_ax.plot(fit_strain, fit_y, '--', color=color, linewidth=2,
-                                       label=f'{region.name} Fit (R²={region.r_squared:.4f})')
-                            
-                            # Add E value annotation if show_e_values is enabled
-                            if self.stress_canvas.show_e_values:
-                                mid_x = region.strain[len(region.strain)//2]
-                                mid_y = region.stress[len(region.stress)//2]
-                                temp_ax.annotate(f'E = {region.elastic_modulus:.2f} MPa',
-                                               xy=(mid_x, mid_y),
-                                               xytext=(mid_x * 1.3, mid_y * 1.1),
-                                               fontsize=10, fontweight='bold',
-                                               bbox=dict(boxstyle='round,pad=0.4', facecolor='yellow', alpha=0.7),
-                                               arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0.2'))
+                            fit_strain, fit_y, line_style, line_label = self.stress_canvas.get_region_display(region)
+                            temp_ax.plot(fit_strain, fit_y, linestyle=line_style, color=color,
+                                        linewidth=self.stress_canvas.fit_linewidth,
+                                        dash_capstyle='butt', zorder=6,
+                                       label=(line_label if self.show_region_fits_checkbox.isChecked() else '_nolegend_'))
+                            mid_idx = len(region.strain) // 2
+                            self._add_export_e_annotation(
+                                temp_ax, region, region.strain[mid_idx], region.stress[mid_idx], idx + 1
+                            )
                     
-                    temp_ax.set_xlabel('Normalized Strain [-]', fontsize=11, fontweight='bold')
+                    if self.show_strain_percent:
+                        temp_ax.xaxis.set_major_formatter(PercentFormatter(xmax=1.0, decimals=2))
+                        temp_ax.set_xlabel('Strain [%]', fontsize=11, fontweight='bold')
+                    else:
+                        temp_ax.xaxis.set_major_formatter(ScalarFormatter(useMathText=True))
+                        temp_ax.set_xlabel('Normalized Strain [-]', fontsize=11, fontweight='bold')
                     temp_ax.set_ylabel('Stress [MPa]', fontsize=11, fontweight='bold')
                     temp_ax.set_title(f'Stress-Strain: {sheet_name}', fontsize=12, fontweight='bold')
+                    temp_ax.set_xlim(left=0)
+                    temp_ax.set_ylim(bottom=0)
                     temp_ax.grid(True, alpha=0.3, linestyle='--')
                     temp_ax.legend()
                     
                     # Save plot
-                    plot_file = Path(directory) / f"{sheet_name}_stress_strain.png"
-                    temp_figure.savefig(str(plot_file), dpi=300, bbox_inches='tight')
+                    file_suffix = self.export_format_combo.currentText().lower()
+                    plot_file = Path(directory) / f"{sheet_name}_stress_strain.{file_suffix}"
+                    temp_figure.tight_layout()
+                    temp_figure.savefig(str(plot_file), dpi=self.export_dpi_spin.value())
                     exported_files.append(plot_file.name)
                 
                 QMessageBox.information(
@@ -2026,6 +2653,7 @@ class StressStrainGUI(QMainWindow):
         
         # Save current sheet's regions and geometry before saving session
         if self.current_sheet is not None:
+            self.save_current_annotation_positions()
             if self.stress_canvas.linear_regions:
                 self.sheet_regions[self.current_sheet] = self.stress_canvas.linear_regions.copy()
             if hasattr(self, 'geometry_params'):
@@ -2061,7 +2689,9 @@ class StressStrainGUI(QMainWindow):
                             'intercept': region.intercept,
                             'slope': region.slope,
                             'std_err': region.std_err,
-                            'p_value': region.p_value
+                            'p_value': region.p_value,
+                            'annotation_position': list(region.annotation_position)
+                                if region.annotation_position is not None else None
                         }
                         for region in regions
                     ]
@@ -2126,6 +2756,7 @@ class StressStrainGUI(QMainWindow):
                 
                 self.export_excel_btn.setEnabled(True)
                 self.export_plots_btn.setEnabled(True)
+                self.export_force_btn.setEnabled(True)
                 self.export_all_sheets_btn.setEnabled(True)
                 self.stats_btn.setEnabled(True)
                 self.save_session_btn.setEnabled(True)
@@ -2170,6 +2801,10 @@ class StressStrainGUI(QMainWindow):
                                     strain_sheet,
                                     stress_sheet,
                                     region_data['name']
+                                )
+                                new_region.annotation_position = (
+                                    tuple(region_data['annotation_position'])
+                                    if region_data.get('annotation_position') is not None else None
                                 )
                                 reconstructed_regions.append(new_region)
                             
@@ -2236,11 +2871,14 @@ class StressStrainGUI(QMainWindow):
             # Extract strain and force
             self.raw_strain = pd.to_numeric(data_df.iloc[:, 0], errors='coerce').values
             self.force = pd.to_numeric(data_df.iloc[:, 1], errors='coerce').values
+            source_rows = np.arange(3, 3 + len(data_df))
             
             # Remove NaN values
             valid_mask = ~(np.isnan(self.raw_strain) | np.isnan(self.force))
             self.raw_strain = self.raw_strain[valid_mask]
             self.force = self.force[valid_mask]
+            self.excel_rows = source_rows[valid_mask]
+            self.source_columns = {'strain': 'A', 'force': 'B', 'stress': 'F'}
             
             # Calculate normalized strain and stress using GUI values
             self.strain = self.raw_strain / self.geometry_params['L0']
@@ -2271,6 +2909,12 @@ class StressStrainGUI(QMainWindow):
                 self.raw_data,
                 f"Stress-Strain: {sheet_name}"
             )
+            for canvas in (self.force_canvas, self.stress_canvas):
+                canvas.excel_rows = self.excel_rows
+                canvas.source_columns = self.source_columns.copy()
+                canvas.strain_as_percent = self.show_strain_percent
+            self.update_data_mapping()
+            self.export_selected_btn.setEnabled(True)
             
             # Enable region selection
             self.select_region_btn.setEnabled(True)
